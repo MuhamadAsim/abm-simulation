@@ -1,0 +1,33 @@
+# Default configuration for Child Protection ABM.
+# All tunable parameters live here; thresholds are null until calibrated.
+
+simulation:
+  step_minutes: 5        # Duration of each simulation tick in minutes
+  burn_in_steps: 1000    # Initial steps for baseline burn-in without stranger
+  run_steps: 2016        # Evaluation window (2016 * 5 min = 7 days)
+  seed: 42               # Base RNG seed passed to numpy.random.Generator
+
+baseline:
+  alpha_default: 0.03        # EWMA learning rate for routine baseline factors
+  alpha_risk_factors: 0.005  # Slower EWMA learning rate for risk-sensitive factors
+  freeze_on_alert: true      # Freeze baseline updates when detector is in alert state
+
+detection:
+  ewma_lambda: 0.2           # Smoothing parameter for the composite anomaly EWMA
+  threshold_yellow: null     # Calibrated from no-stranger runs (null until calibrated)
+  threshold_red: null        # Calibrated from no-stranger runs (null until calibrated)
+  weights:
+    duration: 0.25           # w1: weight for location/interaction duration deviation
+    trust_network: 0.25      # w2: weight for trust-edge deviation
+    stranger_proximity: 0.25 # w3: weight for stranger proximity / exposure
+    co_occurrence: 0.25      # w4: weight for unusual co-occurrence patterns
+  red_requires_n_components_above_p95: 2  # Confirmation count for red alert
+
+stranger:
+  initial_trust: 0.05        # Initial trust edge weight for stranger agent in [0, 1]
+  aggression_level: 0.5      # Stranger policy intensity parameter in [0, 1]
+  introduction_step: null    # Step at which stranger is introduced (null = no stranger)
+
+calibration:
+  target_arl0_steps: null    # Target Average Run Length under null (steps, not per-step rate)
+  n_runs: 1000               # Number of Monte Carlo runs for calibration

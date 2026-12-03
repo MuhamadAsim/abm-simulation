@@ -1,0 +1,33 @@
+# Park scenario configuration overrides.
+# Stranger targets the park context after burn-in.
+
+simulation:
+  step_minutes: 5
+  burn_in_steps: 1000
+  run_steps: 2016
+  seed: 42
+
+baseline:
+  alpha_default: 0.03
+  alpha_risk_factors: 0.005
+  freeze_on_alert: true
+
+detection:
+  ewma_lambda: 0.2
+  threshold_yellow: null
+  threshold_red: null
+  weights:
+    duration: 0.25
+    trust_network: 0.25
+    stranger_proximity: 0.25
+    co_occurrence: 0.25
+  red_requires_n_components_above_p95: 2
+
+stranger:
+  initial_trust: 0.05
+  aggression_level: 0.7      # Higher aggression profile for park scenario
+  introduction_step: 1000    # Introduced after burn-in in park scenario
+
+calibration:
+  target_arl0_steps: null
+  n_runs: 1000
