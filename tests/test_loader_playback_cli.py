@@ -126,6 +126,7 @@ def test_cli_run_list_replay_and_dashboard(
     project_root: Path,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """CLI subcommands run, list-runs, replay, and dashboard work end-to-end."""
     cfg_path = project_root / "configs" / "default.yaml"
@@ -164,9 +165,23 @@ def test_cli_run_list_replay_and_dashboard(
     assert "steps_match=True" in replay_out
     assert "events_match=True" in replay_out
 
+    launched: dict[str, object] = {}
+
+    def _fake_launch(
+        *,
+        run_id: str | None = None,
+        output_base_dir: Path | None = None,
+        port: int = 8765,
+    ) -> None:
+        launched["run_id"] = run_id
+        launched["output_base_dir"] = output_base_dir
+        launched["port"] = port
+
+    monkeypatch.setattr("cpabm.dashboard.launch_dashboard", _fake_launch)
     assert cli_main(["dashboard", "--run", run_id, "--output-dir", str(tmp_path)]) == 0
     dash_out = capsys.readouterr().out
     assert run_id in dash_out
+    assert launched["run_id"] == run_id
 
     # Missing run fails cleanly
     assert cli_main(["replay", "nonexistent-run", "--output-dir", str(tmp_path)]) == 1
