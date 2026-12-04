@@ -100,6 +100,11 @@ detection:
   sigmoid_scale: 1.0
   provisional_quantiles: [0.99, 0.999]
   park_growth_rate_ewma_limit: 0.005
+  deviation_directions:
+    duration: upper
+    trust_network: lower
+    stranger_proximity: upper
+    co_occurrence: both
 
 stranger:
   initial_trust: 0.05        # Initial trust edge weight for stranger agent in [0, 1]

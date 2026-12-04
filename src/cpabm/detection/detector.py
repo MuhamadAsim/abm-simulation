@@ -161,7 +161,12 @@ class AnomalyDetector:
                 std,
                 min_std=self.baseline.min_std,
             )
-            dev = normalize_deviation(z, sigmoid_scale=self.config.sigmoid_scale)
+            direction = self.config.deviation_directions.get(factor, "both")
+            dev = normalize_deviation(
+                z,
+                sigmoid_scale=self.config.sigmoid_scale,
+                direction=direction,
+            )
             normalized_deviations[factor] = dev
             z_scores[factor] = z
             resolved_means[factor] = resolved.stats.mean

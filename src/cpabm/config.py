@@ -4,9 +4,20 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
+
+DeviationDirection = Literal["upper", "lower", "both"]
+
+
+def _default_deviation_directions() -> dict[str, DeviationDirection]:
+    return {
+        "duration": "upper",
+        "trust_network": "lower",
+        "stranger_proximity": "upper",
+        "co_occurrence": "both",
+    }
 
 
 @dataclass(frozen=True)
@@ -116,6 +127,9 @@ class DetectionConfig:
     sigmoid_scale: float = 1.0
     provisional_quantiles: tuple[float, float] = (0.99, 0.999)
     park_growth_rate_ewma_limit: float = 0.005
+    deviation_directions: dict[str, DeviationDirection] = field(
+        default_factory=_default_deviation_directions
+    )
     location_weight_overrides: dict[str, DetectionWeightsConfig] | None = None
 
 
@@ -208,6 +222,20 @@ def _require_mapping(raw: Any, section: str) -> dict[str, Any]:
     return raw
 
 
+def _parse_directions(raw: Any) -> dict[str, DeviationDirection]:
+    if raw is None:
+        return _default_deviation_directions()
+    mapping = _require_mapping(raw, "detection.deviation_directions")
+    parsed: dict[str, DeviationDirection] = {}
+    for factor, direction in mapping.items():
+        val = str(direction)
+        if val not in ("upper", "lower", "both"):
+            raise ValueError(
+                f"Invalid deviation direction '{val}' for '{factor}'; "
+                "expected 'upper', 'lower', or 'both'."
+            )
+        parsed[str(factor)] = val  # type: ignore[assignment]
+    return parsed
 def _parse_weights(raw: dict[str, Any]) -> DetectionWeightsConfig:
     return DetectionWeightsConfig(
         duration=float(raw["duration"]),
@@ -389,6 +417,7 @@ def load_config(path: str | Path) -> AppConfig:
             park_growth_rate_ewma_limit=float(
                 det_raw.get("park_growth_rate_ewma_limit", 0.005)
             ),
+            deviation_directions=_parse_directions(det_raw.get("deviation_directions")),
             location_weight_overrides=loc_overrides,
         ),
         stranger=StrangerConfig(

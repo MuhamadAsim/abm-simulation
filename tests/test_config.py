@@ -24,6 +24,12 @@ def test_load_default_config(default_config: AppConfig) -> None:
     assert default_config.detection.threshold_yellow is None
     assert default_config.detection.threshold_red is None
     assert default_config.detection.red_requires_n_components_above_p95 == 2
+    assert default_config.detection.deviation_directions == {
+        "duration": "upper",
+        "trust_network": "lower",
+        "stranger_proximity": "upper",
+        "co_occurrence": "both",
+    }
 
     weights = default_config.detection.weights
     assert (
@@ -48,4 +54,6 @@ def test_load_scenario_configs(project_root: Path) -> None:
 
     assert school_cfg.stranger.introduction_step == 16128
     assert park_cfg.stranger.introduction_step == 16128
+    assert school_cfg.stranger.introduction_step >= school_cfg.simulation.burn_in_steps
+    assert park_cfg.stranger.introduction_step >= park_cfg.simulation.burn_in_steps
     assert park_cfg.stranger.aggression_level == 0.7
