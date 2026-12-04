@@ -62,5 +62,7 @@ module = [
     "matplotlib.*",
     "pandas.*",
     "joblib.*",
+    "pyarrow.*",
+    "solara.*",
 ]
 ignore_missing_imports = true

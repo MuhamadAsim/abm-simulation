@@ -6,11 +6,86 @@ simulation:
   burn_in_steps: 1000    # Initial steps for baseline burn-in without stranger
   run_steps: 2016        # Evaluation window (2016 * 5 min = 7 days)
   seed: 42               # Base RNG seed passed to numpy.random.Generator
+  scenario_name: default
+
+clock:
+  start_hour: 7          # Hour of day at step 0 (0-23)
+  term_days: 10          # Consecutive term days before holiday block
+  holiday_days: 4        # Consecutive holiday days per cycle
+  weekend_start_day: 5   # Day-of-week index (0=Mon..6=Sun) where weekend begins
+  morning_start_hour: 6
+  afternoon_start_hour: 12
+  evening_start_hour: 18
+  night_start_hour: 22
+
+locations:
+  home:
+    trust_score: 0.95
+    open_hour: 0
+    close_hour: 24
+  school:
+    trust_score: 0.85
+    open_hour: 8
+    close_hour: 15
+  park:
+    trust_score: 0.60
+    open_hour: 7
+    close_hour: 20
+
+routine:
+  park_visit_probability_weekday_term: 0.50
+  park_visit_probability_weekend: 0.65
+  park_visit_probability_holiday: 0.70
+  dwell_distributions:
+    home:
+      mean_minutes: 120.0
+      std_minutes: 30.0
+      min_minutes: 30.0
+      max_minutes: 360.0
+    school:
+      mean_minutes: 360.0
+      std_minutes: 20.0
+      min_minutes: 240.0
+      max_minutes: 420.0
+    park:
+      mean_minutes: 60.0
+      std_minutes: 20.0
+      min_minutes: 15.0
+      max_minutes: 150.0
+
+known_individuals:
+  parent:
+    initial_trust: 0.95
+    aggression: 0.0
+    trust_drift_per_step: 0.0005
+    work_start_hour: 9
+    work_end_hour: 17
+    park_visit_probability: 0.0
+  teacher:
+    initial_trust: 0.80
+    aggression: 0.0
+    trust_drift_per_step: 0.0005
+    work_start_hour: 8
+    work_end_hour: 15
+    park_visit_probability: 0.0
+  friend:
+    initial_trust: 0.75
+    aggression: 0.0
+    trust_drift_per_step: 0.0005
+    work_start_hour: 8
+    work_end_hour: 15
+    park_visit_probability: 0.5
+
+trust:
+  growth_rate_smoothing_alpha: 0.3
 
 baseline:
   alpha_default: 0.03        # EWMA learning rate for routine baseline factors
   alpha_risk_factors: 0.005  # Slower EWMA learning rate for risk-sensitive factors
   freeze_on_alert: true      # Freeze baseline updates when detector is in alert state
+  min_samples: 10            # Cold-start sample threshold per (factor, context)
+  min_std: 0.001             # Variance/std floor to avoid division by zero
+  cooldown_steps: 6          # Green steps required to unfreeze baseline
 
 detection:
   ewma_lambda: 0.2           # Smoothing parameter for the composite anomaly EWMA
@@ -22,12 +97,25 @@ detection:
     stranger_proximity: 0.25 # w3: weight for stranger proximity / exposure
     co_occurrence: 0.25      # w4: weight for unusual co-occurrence patterns
   red_requires_n_components_above_p95: 2  # Confirmation count for red alert
+  sigmoid_scale: 1.0
+  provisional_quantiles: [0.99, 0.999]
 
 stranger:
   initial_trust: 0.05        # Initial trust edge weight for stranger agent in [0, 1]
   aggression_level: 0.5      # Stranger policy intensity parameter in [0, 1]
   introduction_step: null    # Step at which stranger is introduced (null = no stranger)
+  r_min: 0.02                # Minimum logistic trust growth rate (aggression=0)
+  r_max: 0.20                # Maximum logistic trust growth rate (aggression=1)
+  trust_decay_per_step: 0.005 # Trust decay per step when not in proximity
+  harm_threshold: 0.60       # Stranger trust threshold indicating harm event
+  allowed_locations: [school, park]
 
 calibration:
   target_arl0_steps: null    # Target Average Run Length under null (steps, not per-step rate)
   n_runs: 1000               # Number of Monte Carlo runs for calibration
+
+recording:
+  output_dir_parts: [outputs, runs]
+  flush_every_n_steps: 50
+  baseline_snapshot_every_n_steps: 100
+  schema_version: "1.0.0"

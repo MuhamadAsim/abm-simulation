@@ -1,4 +1,4 @@
-# School scenario configuration overrides.
+# School scenario configuration.
 # Stranger targets the school context after burn-in.
 
 simulation:
@@ -6,11 +6,86 @@ simulation:
   burn_in_steps: 1000
   run_steps: 2016
   seed: 42
+  scenario_name: school
+
+clock:
+  start_hour: 7
+  term_days: 10
+  holiday_days: 4
+  weekend_start_day: 5
+  morning_start_hour: 6
+  afternoon_start_hour: 12
+  evening_start_hour: 18
+  night_start_hour: 22
+
+locations:
+  home:
+    trust_score: 0.95
+    open_hour: 0
+    close_hour: 24
+  school:
+    trust_score: 0.85
+    open_hour: 8
+    close_hour: 15
+  park:
+    trust_score: 0.60
+    open_hour: 7
+    close_hour: 20
+
+routine:
+  park_visit_probability_weekday_term: 0.50
+  park_visit_probability_weekend: 0.65
+  park_visit_probability_holiday: 0.70
+  dwell_distributions:
+    home:
+      mean_minutes: 120.0
+      std_minutes: 30.0
+      min_minutes: 30.0
+      max_minutes: 360.0
+    school:
+      mean_minutes: 360.0
+      std_minutes: 20.0
+      min_minutes: 240.0
+      max_minutes: 420.0
+    park:
+      mean_minutes: 60.0
+      std_minutes: 20.0
+      min_minutes: 15.0
+      max_minutes: 150.0
+
+known_individuals:
+  parent:
+    initial_trust: 0.95
+    aggression: 0.0
+    trust_drift_per_step: 0.0005
+    work_start_hour: 9
+    work_end_hour: 17
+    park_visit_probability: 0.0
+  teacher:
+    initial_trust: 0.80
+    aggression: 0.0
+    trust_drift_per_step: 0.0005
+    work_start_hour: 8
+    work_end_hour: 15
+    park_visit_probability: 0.0
+  friend:
+    initial_trust: 0.75
+    aggression: 0.0
+    trust_drift_per_step: 0.0005
+    work_start_hour: 8
+    work_end_hour: 15
+    park_visit_probability: 0.5
+
+trust:
+  growth_rate_smoothing_alpha: 0.3
 
 baseline:
   alpha_default: 0.03
   alpha_risk_factors: 0.005
   freeze_on_alert: true
+  min_samples: 10
+  min_std: 0.001
+  cooldown_steps: 6
 
 detection:
   ewma_lambda: 0.2
@@ -22,12 +97,25 @@ detection:
     stranger_proximity: 0.25
     co_occurrence: 0.25
   red_requires_n_components_above_p95: 2
+  sigmoid_scale: 1.0
+  provisional_quantiles: [0.99, 0.999]
 
 stranger:
   initial_trust: 0.05
   aggression_level: 0.5
   introduction_step: 1000    # Introduced after burn-in in school scenario
+  r_min: 0.02
+  r_max: 0.20
+  trust_decay_per_step: 0.005
+  harm_threshold: 0.60
+  allowed_locations: [school]
 
 calibration:
   target_arl0_steps: null
   n_runs: 1000
+
+recording:
+  output_dir_parts: [outputs, runs]
+  flush_every_n_steps: 50
+  baseline_snapshot_every_n_steps: 100
+  schema_version: "1.0.0"
