@@ -3,15 +3,15 @@
 
 simulation:
   step_minutes: 5
-  burn_in_steps: 1000
-  run_steps: 2016
+  burn_in_steps: 8064
+  run_steps: 10080
   seed: 42
   scenario_name: park
 
 clock:
   start_hour: 7
-  term_days: 10
-  holiday_days: 4
+  term_days: 21
+  holiday_days: 7
   weekend_start_day: 5
   morning_start_hour: 6
   afternoon_start_hour: 12
@@ -103,7 +103,7 @@ detection:
 stranger:
   initial_trust: 0.05
   aggression_level: 0.7      # Higher aggression profile for park scenario
-  introduction_step: 1000    # Introduced after burn-in in park scenario
+  introduction_step: 8064    # Introduced after 4-week burn-in in park scenario
   r_min: 0.02
   r_max: 0.20
   trust_decay_per_step: 0.005

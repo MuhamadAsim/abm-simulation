@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pyarrow.parquet as pq
 import pytest
 
@@ -55,6 +56,7 @@ def test_headless_no_stranger_run_persists_valid_run_folder(
     assert manifest["run_id"] == "20261204-000000-42"
     assert manifest["seed"] == 42
     assert manifest["n_steps"] == 120
+    assert manifest["thresholds_status"] == "provisional"
     assert manifest["end_time"] is not None
 
     steps_table = pq.read_table(run_dir / "steps.parquet")
@@ -99,3 +101,17 @@ def test_interrupted_run_leaves_readable_files(
     manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["n_steps"] == 63
     assert manifest["end_time"] is not None
+
+
+def test_same_seed_identical(
+    default_config: AppConfig,
+    tmp_path: Path,
+) -> None:
+    """Two headless runs with identical config and seed produce identical steps.parquet."""
+    _, run_dir_a = run_headless(default_config, steps=300, output_base_dir=tmp_path)
+    _, run_dir_b = run_headless(default_config, steps=300, output_base_dir=tmp_path)
+
+    assert run_dir_a != run_dir_b
+    df_a = pd.read_parquet(run_dir_a / "steps.parquet")
+    df_b = pd.read_parquet(run_dir_b / "steps.parquet")
+    pd.testing.assert_frame_equal(df_a, df_b)

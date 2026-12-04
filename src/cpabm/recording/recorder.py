@@ -182,10 +182,22 @@ def _library_versions() -> dict[str, str]:
     }
 
 
-def make_run_id(seed: int, now: datetime | None = None) -> str:
-    """Generate a run identifier formatted as YYYYMMDD-HHMMSS-<seed>."""
+def make_run_id(
+    seed: int,
+    now: datetime | None = None,
+    output_base_dir: Path | None = None,
+) -> str:
+    """Generate a collision-safe run identifier formatted as YYYYMMDD-HHMMSS-<seed>[-N]."""
     ts = now or datetime.now(UTC)
-    return f"{ts.strftime('%Y%m%d-%H%M%S')}-{seed}"
+    base_id = f"{ts.strftime('%Y%m%d-%H%M%S')}-{seed}"
+    if output_base_dir is None:
+        return base_id
+    candidate = base_id
+    counter = 1
+    while (output_base_dir / candidate).exists():
+        candidate = f"{base_id}-{counter}"
+        counter += 1
+    return candidate
 
 
 class StepRecorder:
@@ -200,10 +212,11 @@ class StepRecorder:
         self.records.append(record)
 
     def to_dataframe(self) -> pd.DataFrame:
-        """Export recorded step logs as a pandas DataFrame."""
+        """Export recorded step logs as a pandas DataFrame matching STEPS_SCHEMA."""
         if not self.records:
-            return pd.DataFrame(columns=STEPS_SCHEMA.names)
-        return pd.DataFrame([asdict(r) for r in self.records])
+            return STEPS_SCHEMA.empty_table().to_pandas()
+        table = pa.Table.from_pylist([asdict(r) for r in self.records], schema=STEPS_SCHEMA)
+        return table.to_pandas()
 
 
 class RunRecorder:
@@ -214,14 +227,30 @@ class RunRecorder:
         config: AppConfig,
         output_base_dir: Path | None = None,
         run_id: str | None = None,
-        thresholds_status: str = "uncalibrated",
+        thresholds_status: str = "provisional",
     ) -> None:
         """Create the run directory, write initial metadata, and open buffered writers."""
         self.config = config
-        self.run_id = run_id or make_run_id(config.simulation.seed)
         base = output_base_dir if output_base_dir is not None else config.recording.output_dir
-        self.run_dir = base / self.run_id
-        self.run_dir.mkdir(parents=True, exist_ok=True)
+        base.mkdir(parents=True, exist_ok=True)
+        if run_id is not None:
+            self.run_id = run_id
+            self.run_dir = base / run_id
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            base_id = make_run_id(config.simulation.seed)
+            candidate = base_id
+            counter = 1
+            while True:
+                target_dir = base / candidate
+                try:
+                    target_dir.mkdir(parents=False, exist_ok=False)
+                    self.run_id = candidate
+                    self.run_dir = target_dir
+                    break
+                except FileExistsError:
+                    candidate = f"{base_id}-{counter}"
+                    counter += 1
 
         self.flush_every_n_steps = max(1, config.recording.flush_every_n_steps)
         self.thresholds_status = thresholds_status
@@ -313,6 +342,7 @@ class RunRecorder:
         source: str = "system",
         ground_truth_label: str = "none",
         status: str = "applied",
+        command_type: str | None = None,
         error: str | None = None,
     ) -> None:
         """Immediately append and flush an event line to events.jsonl."""
@@ -326,6 +356,8 @@ class RunRecorder:
             "ground_truth_label": ground_truth_label,
             "status": status,
         }
+        if command_type is not None:
+            payload["command_type"] = command_type
         if error is not None:
             payload["error"] = error
         self._events_file.write(json.dumps(payload) + "\n")

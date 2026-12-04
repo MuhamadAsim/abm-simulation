@@ -25,8 +25,8 @@ class ClockConfig:
     """Config-driven calendar and time-of-day bucket boundaries."""
 
     start_hour: int = 7
-    term_days: int = 10
-    holiday_days: int = 4
+    term_days: int = 21
+    holiday_days: int = 7
     weekend_start_day: int = 5
     morning_start_hour: int = 6
     afternoon_start_hour: int = 12
@@ -259,8 +259,8 @@ def load_config(path: str | Path) -> AppConfig:
     clock_raw = root.get("clock") or {}
     clock_cfg = ClockConfig(
         start_hour=int(clock_raw.get("start_hour", 7)),
-        term_days=int(clock_raw.get("term_days", 10)),
-        holiday_days=int(clock_raw.get("holiday_days", 4)),
+        term_days=int(clock_raw.get("term_days", 21)),
+        holiday_days=int(clock_raw.get("holiday_days", 7)),
         weekend_start_day=int(clock_raw.get("weekend_start_day", 5)),
         morning_start_hour=int(clock_raw.get("morning_start_hour", 6)),
         afternoon_start_hour=int(clock_raw.get("afternoon_start_hour", 12)),

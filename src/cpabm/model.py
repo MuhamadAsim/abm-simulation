@@ -1,9 +1,11 @@
-"""Mesa 3 Model orchestrating agents, locations, time, trust, and recording."""
+"""Mesa 3 Model orchestrating agents, commands, locations, time, trust, and recording."""
 
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
+from typing import Any, Literal
 
 import mesa
 import numpy as np
@@ -12,14 +14,33 @@ from cpabm.agents.child import ChildAgent
 from cpabm.agents.known_individual import KnownIndividualAgent, KnownRole
 from cpabm.agents.stranger import StrangerAgent
 from cpabm.config import AppConfig
-from cpabm.environment.clock import SimulationClock
+from cpabm.control.commands import (
+    Command,
+    CommandQueue,
+    CommandResult,
+    CommandSource,
+    ForceNextLocation,
+    Pause,
+    QueuedCommand,
+    RemoveAgent,
+    Resume,
+    SetAggression,
+    SetContext,
+    SetDwell,
+    SetSpeed,
+    SetTrust,
+    SpawnStranger,
+    UIActionRecord,
+    command_to_params,
+)
+from cpabm.environment.clock import DayType, Season, SimulationClock
 from cpabm.environment.location import Location
 from cpabm.recording.recorder import RunRecorder, StepRecord, StepRecorder
 from cpabm.trust.trust_network import TrustNetwork
 
 
 class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
-    """Top-level Mesa 3 ABM owning agents, environment locations, clock, and step execution."""
+    """Top-level Mesa 3 ABM owning agents, commands, environment, clock, and step execution."""
 
     def __init__(
         self,
@@ -34,6 +55,13 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         super().__init__(rng=rng)
         self.config = config
         self.current_step: int = 0
+
+        self.paused: bool = False
+        self.speed_steps_per_second: float = 5.0
+        self.command_queue = CommandQueue()
+        self.command_results: list[CommandResult] = []
+        self.ui_actions: list[UIActionRecord] = []
+        self.event_log: list[dict[str, Any]] = []
 
         self.clock = SimulationClock(config.simulation.step_minutes, config.clock)
         self.locations: dict[str, Location] = {
@@ -67,14 +95,23 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
 
         self.strangers: dict[str, StrangerAgent] = {}
         self._next_stranger_index: int = 1
+        self._harm_crossed_agents: set[str] = set()
 
+        thresholds_status = (
+            "calibrated"
+            if (
+                config.detection.threshold_yellow is not None
+                and config.detection.threshold_red is not None
+            )
+            else "provisional"
+        )
         self.step_recorder = StepRecorder()
         self.run_recorder: RunRecorder | None = (
             RunRecorder(
                 config=config,
                 output_base_dir=output_base_dir,
                 run_id=run_id,
-                thresholds_status="uncalibrated",
+                thresholds_status=thresholds_status,
             )
             if record_to_disk
             else None
@@ -84,6 +121,312 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
     def run_phase(self) -> str:
         """Return 'burn_in' or 'live' based on current_step vs burn_in_steps."""
         return "burn_in" if self.current_step < self.config.simulation.burn_in_steps else "live"
+
+    def enqueue_command(
+        self,
+        command: Command,
+        *,
+        source: CommandSource = "script",
+        ground_truth_label: str | None = None,
+    ) -> CommandResult | None:
+        """Queue a simulation command for step-start execution, or apply control-plane command."""
+        if isinstance(command, (Pause, Resume, SetSpeed)):
+            return self._apply_control_command(command)
+        self.command_queue.enqueue(command, source=source, ground_truth_label=ground_truth_label)
+        return None
+
+    def _apply_control_command(self, command: Pause | Resume | SetSpeed) -> CommandResult:
+        """Apply control-plane command immediately without logging to simulation events.jsonl."""
+        cmd_name = type(command).__name__
+        params = command_to_params(command)
+        status: Literal["applied", "rejected"]
+        if isinstance(command, Pause):
+            self.paused = True
+            status, msg = "applied", "Simulation paused."
+        elif isinstance(command, Resume):
+            self.paused = False
+            status, msg = "applied", "Simulation resumed."
+        else:
+            if not math.isfinite(command.steps_per_second) or command.steps_per_second <= 0.0:
+                status = "rejected"
+                msg = (
+                    f"Invalid speed {command.steps_per_second}: "
+                    "steps_per_second must be finite and > 0."
+                )
+            else:
+                self.speed_steps_per_second = float(command.steps_per_second)
+                status = "applied"
+                msg = f"Speed set to {self.speed_steps_per_second:.2f} steps/s."
+
+        self.ui_actions.append(
+            UIActionRecord(
+                step=self.current_step,
+                command_type=cmd_name,
+                status=status,
+                message=msg,
+                params=params,
+            )
+        )
+        return CommandResult(
+            step=self.current_step,
+            command_type=cmd_name,
+            status=status,
+            message=msg,
+            source="ui",
+            ground_truth_label="none",
+            params=params,
+        )
+
+    def _record_event(
+        self,
+        *,
+        step: int,
+        event_type: str,
+        params: dict[str, Any],
+        source: str,
+        ground_truth_label: str,
+        status: str = "applied",
+        command_type: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {
+            "step": step,
+            "event_type": event_type,
+            "params": params,
+            "source": source,
+            "ground_truth_label": ground_truth_label,
+            "status": status,
+        }
+        if command_type is not None:
+            entry["command_type"] = command_type
+        if error is not None:
+            entry["error"] = error
+        self.event_log.append(entry)
+        if self.run_recorder is not None:
+            self.run_recorder.log_event(
+                step=step,
+                event_type=event_type,
+                params=params,
+                source=source,
+                ground_truth_label=ground_truth_label,
+                status=status,
+                command_type=command_type,
+                error=error,
+            )
+
+    def _stranger_in_proximity(self) -> bool:
+        return any(s.in_proximity for s in self.strangers.values())
+
+    def _resolve_non_child(
+        self, agent_id: str
+    ) -> KnownIndividualAgent | StrangerAgent | None:
+        if agent_id in self.known_individuals:
+            return self.known_individuals[agent_id]
+        if agent_id in self.strangers:
+            return self.strangers[agent_id]
+        return None
+
+    def _resolve_any_agent(
+        self, agent_id: str
+    ) -> ChildAgent | KnownIndividualAgent | StrangerAgent | None:
+        if agent_id == self.child.agent_id:
+            return self.child
+        return self._resolve_non_child(agent_id)
+
+    def _execute_queued_command(self, queued: QueuedCommand) -> CommandResult:
+        """Validate and apply a single simulation command at the start of current_step."""
+        cmd = queued.command
+        cmd_name = type(cmd).__name__
+        params = command_to_params(cmd)
+        error: str | None = None
+        default_label = "none"
+
+        if isinstance(cmd, SpawnStranger):
+            if cmd.location not in self.locations and cmd.location != "off_site":
+                error = f"Unknown location '{cmd.location}' for SpawnStranger."
+            elif not math.isfinite(cmd.aggression) or not (0.0 <= cmd.aggression <= 1.0):
+                error = f"Aggression {cmd.aggression} out of valid range [0, 1]."
+            elif cmd.initial_trust is not None and (
+                not math.isfinite(cmd.initial_trust) or not (0.0 <= cmd.initial_trust <= 1.0)
+            ):
+                error = f"initial_trust {cmd.initial_trust} out of valid range [0, 1]."
+            else:
+                stranger = self.spawn_stranger(
+                    location=cmd.location,
+                    aggression=cmd.aggression,
+                    initial_trust=cmd.initial_trust,
+                    log_spawn_event=False,
+                )
+                params["spawned_agent_id"] = stranger.agent_id
+
+        elif isinstance(cmd, SetAggression):
+            target = self._resolve_non_child(cmd.agent_id)
+            if target is None:
+                error = (
+                    f"Unknown or ineligible agent '{cmd.agent_id}' for SetAggression "
+                    "(must be an existing non-child agent)."
+                )
+            elif not math.isfinite(cmd.aggression) or not (0.0 <= cmd.aggression <= 1.0):
+                error = f"Aggression {cmd.aggression} out of valid range [0, 1]."
+            else:
+                target.aggression = float(cmd.aggression)
+
+        elif isinstance(cmd, SetDwell):
+            if cmd.location not in self.locations:
+                error = f"Unknown location '{cmd.location}' for SetDwell."
+            elif cmd.minutes <= 0:
+                error = f"Invalid dwell minutes {cmd.minutes}: must be > 0."
+            elif cmd.mode not in ("extend_current", "set_once", "set_persistent"):
+                error = f"Invalid SetDwell mode '{cmd.mode}'."
+            elif cmd.mode == "extend_current" and self.child.location_name != cmd.location:
+                error = (
+                    f"Cannot extend_current at '{cmd.location}': child is at "
+                    f"'{self.child.location_name}'."
+                )
+            else:
+                default_label = (
+                    "harm_event" if self._stranger_in_proximity() else "benign_perturbation"
+                )
+                if cmd.mode == "extend_current":
+                    self.child.extend_current_dwell(cmd.minutes)
+                elif cmd.mode == "set_once":
+                    self.child.set_dwell_once(cmd.location, cmd.minutes)
+                else:
+                    self.child.set_dwell_persistent(cmd.location, cmd.minutes)
+
+        elif isinstance(cmd, ForceNextLocation):
+            agent = self._resolve_any_agent(cmd.agent_id)
+            valid_locs = set(self.locations) | (
+                set() if cmd.agent_id == self.child.agent_id else {"work", "off_site"}
+            )
+            if agent is None:
+                error = f"Unknown agent '{cmd.agent_id}' for ForceNextLocation."
+            elif cmd.location not in valid_locs:
+                error = f"Unknown or invalid location '{cmd.location}' for '{cmd.agent_id}'."
+            elif cmd.at_step is not None and cmd.at_step < self.current_step:
+                error = (
+                    f"Invalid at_step={cmd.at_step}: cannot schedule in the past "
+                    f"(current_step={self.current_step})."
+                )
+            else:
+                stranger_at_target = any(
+                    s.location_name == cmd.location for s in self.strangers.values()
+                )
+                is_harm = self._stranger_in_proximity() or (
+                    cmd.agent_id == self.child.agent_id and stranger_at_target
+                )
+                default_label = "harm_event" if is_harm else "benign_perturbation"
+                agent.set_forced_next_location(cmd.location, at_step=cmd.at_step)
+
+        elif isinstance(cmd, SetTrust):
+            target = self._resolve_non_child(cmd.agent_id)
+            if target is None:
+                error = (
+                    f"Unknown or ineligible agent '{cmd.agent_id}' for SetTrust "
+                    "(must be an existing non-child agent)."
+                )
+            elif not math.isfinite(cmd.value) or not (0.0 <= cmd.value <= 1.0):
+                error = f"Trust value {cmd.value} out of valid range [0, 1]."
+            else:
+                self.trust_network.set_trust("child", cmd.agent_id, float(cmd.value))
+
+        elif isinstance(cmd, RemoveAgent):
+            target = self._resolve_non_child(cmd.agent_id)
+            if target is None:
+                error = (
+                    f"Unknown or ineligible agent '{cmd.agent_id}' for RemoveAgent "
+                    "(cannot remove 'child')."
+                )
+            else:
+                for loc in self.locations.values():
+                    loc.remove_occupant(cmd.agent_id)
+                self.trust_network.remove_agent(cmd.agent_id)
+                self.known_individuals.pop(cmd.agent_id, None)
+                self.strangers.pop(cmd.agent_id, None)
+                self._harm_crossed_agents.discard(cmd.agent_id)
+                target.remove()
+
+        elif isinstance(cmd, SetContext):
+            if cmd.clear:
+                self.clock.set_context_override(clear=True)
+            else:
+                season_val: Season | None = None
+                day_type_val: DayType | None = None
+                if cmd.term_or_holiday is not None:
+                    if cmd.term_or_holiday not in (Season.TERM.value, Season.HOLIDAY.value):
+                        error = (
+                            f"Invalid term_or_holiday '{cmd.term_or_holiday}': "
+                            "expected 'term' or 'holiday'."
+                        )
+                    else:
+                        season_val = Season(cmd.term_or_holiday)
+                if error is None and cmd.day_type is not None:
+                    if cmd.day_type not in (DayType.WEEKDAY.value, DayType.WEEKEND.value):
+                        error = (
+                            f"Invalid day_type '{cmd.day_type}': "
+                            "expected 'weekday' or 'weekend'."
+                        )
+                    else:
+                        day_type_val = DayType(cmd.day_type)
+                if error is None and season_val is None and day_type_val is None:
+                    error = "SetContext requires term_or_holiday, day_type, or clear=True."
+                if error is None:
+                    self.clock.set_context_override(season=season_val, day_type=day_type_val)
+        else:
+            error = f"Unsupported simulation command: {cmd_name}."
+
+        if error is not None:
+            result = CommandResult(
+                step=self.current_step,
+                command_type=cmd_name,
+                status="rejected",
+                message=error,
+                source=queued.source,
+                ground_truth_label="none",
+                params=params,
+            )
+            self._record_event(
+                step=self.current_step,
+                event_type="command",
+                command_type=cmd_name,
+                params=params,
+                source=queued.source,
+                ground_truth_label="none",
+                status="rejected",
+                error=error,
+            )
+        else:
+            label = (
+                queued.ground_truth_label
+                if queued.ground_truth_label is not None
+                else default_label
+            )
+            result = CommandResult(
+                step=self.current_step,
+                command_type=cmd_name,
+                status="applied",
+                message=f"{cmd_name} applied at step {self.current_step}.",
+                source=queued.source,
+                ground_truth_label=label,
+                params=params,
+            )
+            self._record_event(
+                step=self.current_step,
+                event_type="command",
+                command_type=cmd_name,
+                params=params,
+                source=queued.source,
+                ground_truth_label=label,
+                status="applied",
+            )
+
+        self.command_results.append(result)
+        return result
+
+    def _apply_pending_commands(self) -> list[CommandResult]:
+        """Drain and execute all queued simulation commands at the start of a step."""
+        pending = self.command_queue.drain()
+        return [self._execute_queued_command(item) for item in pending]
 
     def move_agent(self, agent_id: str, target_location: str) -> None:
         """Move an agent across location occupant sets (handling off-site locations cleanly)."""
@@ -97,13 +440,13 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         location: str = "off_site",
         aggression: float | None = None,
         initial_trust: float | None = None,
+        *,
+        log_spawn_event: bool = True,
     ) -> StrangerAgent:
         """Spawn and register a new StrangerAgent with a unique agent_id."""
         agent_id = f"stranger_{self._next_stranger_index}"
         self._next_stranger_index += 1
-        agg = (
-            self.config.stranger.aggression_level if aggression is None else float(aggression)
-        )
+        agg = self.config.stranger.aggression_level if aggression is None else float(aggression)
         trust = (
             self.config.stranger.initial_trust
             if initial_trust is None
@@ -121,8 +464,8 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         if location in self.locations:
             self.locations[location].add_occupant(agent_id)
         self.trust_network.set_trust("child", agent_id, trust)
-        if self.run_recorder is not None:
-            self.run_recorder.log_event(
+        if log_spawn_event:
+            self._record_event(
                 step=self.current_step,
                 event_type="agent_spawned",
                 params={
@@ -140,7 +483,8 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         """Update interpersonal trust edges after all agents finish moving this step."""
         child_loc = self.child.location_name
 
-        for agent in self.known_individuals.values():
+        for agent_id in sorted(self.known_individuals):
+            agent = self.known_individuals[agent_id]
             if agent.location_name == child_loc and child_loc in self.locations:
                 self.trust_network.update_trust(
                     "child", agent.agent_id, agent.trust_drift_per_step
@@ -149,16 +493,36 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
                 self.trust_network.update_trust("child", agent.agent_id, 0.0)
 
         stranger_cfg = self.config.stranger
-        for stranger in self.strangers.values():
+        for stranger_id in sorted(self.strangers):
+            stranger = self.strangers[stranger_id]
             if stranger.in_proximity and stranger.location_name == child_loc:
                 r = (
                     stranger_cfg.r_min
                     + (stranger_cfg.r_max - stranger_cfg.r_min) * stranger.aggression
                 )
-                self.trust_network.apply_logistic_growth("child", stranger.agent_id, r)
+                updated_trust = self.trust_network.apply_logistic_growth(
+                    "child", stranger.agent_id, r
+                )
             else:
-                self.trust_network.apply_decay(
+                updated_trust = self.trust_network.apply_decay(
                     "child", stranger.agent_id, stranger_cfg.trust_decay_per_step
+                )
+
+            if (
+                updated_trust >= stranger_cfg.harm_threshold
+                and stranger.agent_id not in self._harm_crossed_agents
+            ):
+                self._harm_crossed_agents.add(stranger.agent_id)
+                self._record_event(
+                    step=self.current_step,
+                    event_type="harm_threshold_crossed",
+                    params={
+                        "agent_id": stranger.agent_id,
+                        "trust": updated_trust,
+                        "harm_threshold": stranger_cfg.harm_threshold,
+                    },
+                    source="system",
+                    ground_truth_label="harm_event",
                 )
 
     def _collect_step_record(self) -> StepRecord:
@@ -177,9 +541,7 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         else:
             trust_factor = float(loc_obj.trust_score) if loc_obj is not None else 0.0
 
-        stranger_prox = (
-            1.0 if any(s.in_proximity for s in self.strangers.values()) else 0.0
-        )
+        stranger_prox = 1.0 if self._stranger_in_proximity() else 0.0
         co_occ = float(len(other_occupants))
 
         agent_locations: dict[str, str] = {self.child.agent_id: self.child.location_name}
@@ -234,16 +596,22 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
 
     def step(self) -> None:
         """Advance the simulation by one discrete time step."""
+        # 1. Apply all queued commands strictly at the start of the step.
+        self._apply_pending_commands()
+
+        # 2. Automatic config-driven stranger introduction if configured.
         intro_step = self.config.stranger.introduction_step
         if intro_step is not None and self.current_step == intro_step and not self.strangers:
             self.spawn_stranger()
 
-        self.agents_by_type[ChildAgent].do("step")
-        if KnownIndividualAgent in self.agents_by_type:
-            self.agents_by_type[KnownIndividualAgent].shuffle_do("step")
-        if StrangerAgent in self.agents_by_type:
-            self.agents_by_type[StrangerAgent].shuffle_do("step")
+        # 3. Fixed deterministic stepping order sorted by agent_id (never uses Mesa internal RNG).
+        self.child.step()
+        for agent_id in sorted(self.known_individuals):
+            self.known_individuals[agent_id].step()
+        for agent_id in sorted(self.strangers):
+            self.strangers[agent_id].step()
 
+        # 4. Update trust edges and record step observation.
         self._update_trust_edges()
         record = self._collect_step_record()
         self.step_recorder.log(record)
@@ -262,6 +630,7 @@ def run_headless(
     config: AppConfig,
     *,
     steps: int | None = None,
+    scripted_commands: dict[int, list[QueuedCommand]] | None = None,
     output_base_dir: Path | None = None,
     run_id: str | None = None,
 ) -> tuple[ChildProtectionModel, Path]:
@@ -277,7 +646,14 @@ def run_headless(
     assert model.run_recorder is not None
     total_steps = config.simulation.run_steps if steps is None else steps
     try:
-        for _ in range(total_steps):
+        for step_idx in range(total_steps):
+            if scripted_commands and step_idx in scripted_commands:
+                for item in scripted_commands[step_idx]:
+                    model.enqueue_command(
+                        item.command,
+                        source=item.source,
+                        ground_truth_label=item.ground_truth_label,
+                    )
             model.step()
     finally:
         model.close()
