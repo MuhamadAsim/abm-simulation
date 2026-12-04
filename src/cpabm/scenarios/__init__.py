@@ -1,6 +1,11 @@
-"""Scenario definitions and tipping-point rules."""
+"""Scenario definitions and pluggable tipping-point rules."""
 
-from cpabm.scenarios.park import ParkScenario
-from cpabm.scenarios.school import SchoolScenario
+from cpabm.scenarios.park import ParkScenario, ParkTippingPointRule
+from cpabm.scenarios.school import SchoolScenario, SchoolTippingPointRule
 
-__all__ = ["ParkScenario", "SchoolScenario"]
+__all__ = [
+    "ParkScenario",
+    "ParkTippingPointRule",
+    "SchoolScenario",
+    "SchoolTippingPointRule",
+]

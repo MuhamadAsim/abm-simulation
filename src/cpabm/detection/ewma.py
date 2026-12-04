@@ -15,5 +15,6 @@ class EWMAState:
 
 def update_ewma(state: EWMAState, observation: float, ewma_lambda: float) -> EWMAState:
     """Update the EWMA statistic given a new composite anomaly score."""
-    # TODO(step-7): implement EWMA recurrence update
-    raise NotImplementedError
+    lam = float(ewma_lambda)
+    new_value = lam * float(observation) + (1.0 - lam) * state.value
+    return EWMAState(value=new_value, steps=state.steps + 1)

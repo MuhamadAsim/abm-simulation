@@ -10,10 +10,10 @@ from cpabm.config import AppConfig, load_config
 def test_load_default_config(default_config: AppConfig) -> None:
     """Default YAML config loads into typed dataclasses with expected fields."""
     assert default_config.simulation.step_minutes == 5
-    assert default_config.simulation.burn_in_steps == 8064
-    assert default_config.simulation.run_steps == 10080
+    assert default_config.simulation.burn_in_steps == 16128
+    assert default_config.simulation.run_steps == 18144
     assert default_config.simulation.seed == 42
-    assert default_config.clock.term_days == 21
+    assert default_config.clock.term_days == 14
     assert default_config.clock.holiday_days == 7
 
     assert default_config.baseline.alpha_default == 0.03
@@ -46,6 +46,6 @@ def test_load_scenario_configs(project_root: Path) -> None:
     school_cfg = load_config(project_root / "configs" / "school_scenario.yaml")
     park_cfg = load_config(project_root / "configs" / "park_scenario.yaml")
 
-    assert school_cfg.stranger.introduction_step == 8064
-    assert park_cfg.stranger.introduction_step == 8064
+    assert school_cfg.stranger.introduction_step == 16128
+    assert park_cfg.stranger.introduction_step == 16128
     assert park_cfg.stranger.aggression_level == 0.7

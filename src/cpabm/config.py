@@ -25,7 +25,7 @@ class ClockConfig:
     """Config-driven calendar and time-of-day bucket boundaries."""
 
     start_hour: int = 7
-    term_days: int = 21
+    term_days: int = 14
     holiday_days: int = 7
     weekend_start_day: int = 5
     morning_start_hour: int = 6
@@ -115,6 +115,7 @@ class DetectionConfig:
     red_requires_n_components_above_p95: int
     sigmoid_scale: float = 1.0
     provisional_quantiles: tuple[float, float] = (0.99, 0.999)
+    park_growth_rate_ewma_limit: float = 0.005
     location_weight_overrides: dict[str, DetectionWeightsConfig] | None = None
 
 
@@ -259,7 +260,7 @@ def load_config(path: str | Path) -> AppConfig:
     clock_raw = root.get("clock") or {}
     clock_cfg = ClockConfig(
         start_hour=int(clock_raw.get("start_hour", 7)),
-        term_days=int(clock_raw.get("term_days", 21)),
+        term_days=int(clock_raw.get("term_days", 14)),
         holiday_days=int(clock_raw.get("holiday_days", 7)),
         weekend_start_day=int(clock_raw.get("weekend_start_day", 5)),
         morning_start_hour=int(clock_raw.get("morning_start_hour", 6)),
@@ -385,6 +386,9 @@ def load_config(path: str | Path) -> AppConfig:
             ),
             sigmoid_scale=float(det_raw.get("sigmoid_scale", 1.0)),
             provisional_quantiles=(float(quantiles_raw[0]), float(quantiles_raw[1])),
+            park_growth_rate_ewma_limit=float(
+                det_raw.get("park_growth_rate_ewma_limit", 0.005)
+            ),
             location_weight_overrides=loc_overrides,
         ),
         stranger=StrangerConfig(

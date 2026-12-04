@@ -67,7 +67,7 @@ def test_headless_no_stranger_run_persists_valid_run_folder(
     assert alerts_table.num_rows == 0
 
     baseline_table = pq.read_table(run_dir / "baseline_snapshots.parquet")
-    assert baseline_table.num_rows == 0
+    assert baseline_table.num_rows > 0
 
 
 def test_interrupted_run_leaves_readable_files(

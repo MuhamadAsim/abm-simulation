@@ -8,7 +8,12 @@ from cpabm.recording.recorder import (
     StepRecorder,
     make_run_id,
 )
-from cpabm.recording.replay import ReplayResult, load_commands_from_events, replay_run
+from cpabm.recording.replay import (
+    ReplayResult,
+    load_commands_from_events,
+    load_events,
+    replay_run,
+)
 
 __all__ = [
     "AlertRecord",
@@ -18,6 +23,7 @@ __all__ = [
     "StepRecord",
     "StepRecorder",
     "load_commands_from_events",
+    "load_events",
     "make_run_id",
     "replay_run",
 ]

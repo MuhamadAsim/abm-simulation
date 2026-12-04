@@ -1,10 +1,12 @@
-"""Mesa 3 Model orchestrating agents, commands, locations, time, trust, and recording."""
+"""Mesa 3 Model orchestrating agents, commands, detection, locations, trust, and recording."""
 
 from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from pathlib import Path
+from statistics import median
 from typing import Any, Literal
 
 import mesa
@@ -13,6 +15,8 @@ import numpy as np
 from cpabm.agents.child import ChildAgent
 from cpabm.agents.known_individual import KnownIndividualAgent, KnownRole
 from cpabm.agents.stranger import StrangerAgent
+from cpabm.baseline.baseline import BaselineTracker
+from cpabm.baseline.context import ContextKey
 from cpabm.config import AppConfig
 from cpabm.control.commands import (
     Command,
@@ -33,25 +37,36 @@ from cpabm.control.commands import (
     UIActionRecord,
     command_to_params,
 )
+from cpabm.detection.detector import AnomalyDetector, DetectionResult, Observation
+from cpabm.detection.ewma import EWMAState, update_ewma
+from cpabm.detection.thresholds import AlertLevel, TippingPointRule
 from cpabm.environment.clock import DayType, Season, SimulationClock
 from cpabm.environment.location import Location
-from cpabm.recording.recorder import RunRecorder, StepRecord, StepRecorder
+from cpabm.recording.recorder import (
+    AlertRecord,
+    BaselineSnapshotRow,
+    RunRecorder,
+    StepRecord,
+    StepRecorder,
+)
 from cpabm.trust.trust_network import TrustNetwork
 
 
 class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
-    """Top-level Mesa 3 ABM owning agents, commands, environment, clock, and step execution."""
+    """Top-level Mesa 3 ABM owning agents, commands, detection, and step execution."""
 
     def __init__(
         self,
         config: AppConfig,
         rng: np.random.Generator,
         *,
+        tipping_point_rules: Sequence[TippingPointRule] = (),
+        calibrated_thresholds_path: Path | None = None,
         record_to_disk: bool = False,
         output_base_dir: Path | None = None,
         run_id: str | None = None,
     ) -> None:
-        """Initialize the model with configuration, explicit Generator, and optional persistence."""
+        """Initialize the model with config, explicit Generator, detector, and persistence."""
         super().__init__(rng=rng)
         self.config = config
         self.current_step: int = 0
@@ -62,6 +77,9 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         self.command_results: list[CommandResult] = []
         self.ui_actions: list[UIActionRecord] = []
         self.event_log: list[dict[str, Any]] = []
+        self.alert_history: list[AlertRecord] = []
+        self.detection_history: list[DetectionResult] = []
+        self.latest_detection: DetectionResult | None = None
 
         self.clock = SimulationClock(config.simulation.step_minutes, config.clock)
         self.locations: dict[str, Location] = {
@@ -77,7 +95,9 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
             growth_rate_smoothing_alpha=config.trust.growth_rate_smoothing_alpha
         )
 
-        self.child = ChildAgent(model=self, rng=self.rng, agent_id="child", initial_location="home")
+        self.child = ChildAgent(
+            model=self, rng=self.rng, agent_id="child", initial_location="home"
+        )
         self.locations["home"].add_occupant(self.child.agent_id)
 
         self.known_individuals: dict[str, KnownIndividualAgent] = {}
@@ -96,22 +116,35 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         self.strangers: dict[str, StrangerAgent] = {}
         self._next_stranger_index: int = 1
         self._harm_crossed_agents: set[str] = set()
-
-        thresholds_status = (
-            "calibrated"
-            if (
-                config.detection.threshold_yellow is not None
-                and config.detection.threshold_red is not None
-            )
-            else "provisional"
+        self._prev_teacher_trust: float = self.trust_network.get_trust(
+            "child", "teacher", default=0.0
         )
+        self._teacher_trust_increased: bool = False
+        self._stranger_growth_ewma = EWMAState()
+        self._prev_alert_level = AlertLevel.GREEN
+
+        self.baseline = BaselineTracker(
+            alpha_default=config.baseline.alpha_default,
+            alpha_risk_factors=config.baseline.alpha_risk_factors,
+            freeze_on_alert=config.baseline.freeze_on_alert,
+            min_samples=config.baseline.min_samples,
+            min_std=config.baseline.min_std,
+        )
+        self.detector = AnomalyDetector(
+            baseline=self.baseline,
+            config=config.detection,
+            cooldown_steps=config.baseline.cooldown_steps,
+            tipping_point_rules=tipping_point_rules,
+            calibrated_thresholds_path=calibrated_thresholds_path,
+        )
+
         self.step_recorder = StepRecorder()
         self.run_recorder: RunRecorder | None = (
             RunRecorder(
                 config=config,
                 output_base_dir=output_base_dir,
                 run_id=run_id,
-                thresholds_status=thresholds_status,
+                thresholds_status=self.detector.thresholds_status,
             )
             if record_to_disk
             else None
@@ -187,6 +220,7 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         ground_truth_label: str,
         status: str = "applied",
         command_type: str | None = None,
+        near_stranger: bool | None = None,
         error: str | None = None,
     ) -> None:
         entry: dict[str, Any] = {
@@ -199,6 +233,8 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
         }
         if command_type is not None:
             entry["command_type"] = command_type
+        if near_stranger is not None:
+            entry["near_stranger"] = near_stranger
         if error is not None:
             entry["error"] = error
         self.event_log.append(entry)
@@ -211,6 +247,7 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
                 ground_truth_label=ground_truth_label,
                 status=status,
                 command_type=command_type,
+                near_stranger=near_stranger,
                 error=error,
             )
 
@@ -233,13 +270,18 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
             return self.child
         return self._resolve_non_child(agent_id)
 
-    def _execute_queued_command(self, queued: QueuedCommand) -> CommandResult:
+    def _execute_queued_command(
+        self,
+        queued: QueuedCommand,
+        batch_forced_stranger_locs: set[str] | None = None,
+    ) -> CommandResult:
         """Validate and apply a single simulation command at the start of current_step."""
         cmd = queued.command
         cmd_name = type(cmd).__name__
         params = command_to_params(cmd)
         error: str | None = None
         default_label = "none"
+        near_stranger: bool | None = None
 
         if isinstance(cmd, SpawnStranger):
             if cmd.location not in self.locations and cmd.location != "off_site":
@@ -284,9 +326,8 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
                     f"'{self.child.location_name}'."
                 )
             else:
-                default_label = (
-                    "harm_event" if self._stranger_in_proximity() else "benign_perturbation"
-                )
+                near_stranger = self._stranger_in_proximity()
+                default_label = "benign_perturbation"
                 if cmd.mode == "extend_current":
                     self.child.extend_current_dwell(cmd.minutes)
                 elif cmd.mode == "set_once":
@@ -309,13 +350,18 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
                     f"(current_step={self.current_step})."
                 )
             else:
-                stranger_at_target = any(
-                    s.location_name == cmd.location for s in self.strangers.values()
+                near_stranger = self._stranger_in_proximity()
+                stranger_forced_same_dest = (
+                    batch_forced_stranger_locs is not None
+                    and cmd.location in batch_forced_stranger_locs
+                ) or any(
+                    s._forced_next_location == cmd.location
+                    for s in self.strangers.values()
                 )
-                is_harm = self._stranger_in_proximity() or (
-                    cmd.agent_id == self.child.agent_id and stranger_at_target
+                leaving_with_stranger = (
+                    cmd.agent_id == self.child.agent_id and stranger_forced_same_dest
                 )
-                default_label = "harm_event" if is_harm else "benign_perturbation"
+                default_label = "harm_event" if leaving_with_stranger else "benign_perturbation"
                 agent.set_forced_next_location(cmd.location, at_step=cmd.at_step)
 
         elif isinstance(cmd, SetTrust):
@@ -409,6 +455,7 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
                 source=queued.source,
                 ground_truth_label=label,
                 params=params,
+                near_stranger=near_stranger,
             )
             self._record_event(
                 step=self.current_step,
@@ -418,6 +465,7 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
                 source=queued.source,
                 ground_truth_label=label,
                 status="applied",
+                near_stranger=near_stranger,
             )
 
         self.command_results.append(result)
@@ -426,7 +474,16 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
     def _apply_pending_commands(self) -> list[CommandResult]:
         """Drain and execute all queued simulation commands at the start of a step."""
         pending = self.command_queue.drain()
-        return [self._execute_queued_command(item) for item in pending]
+        batch_forced_stranger_locs: set[str] = {
+            item.command.location
+            for item in pending
+            if isinstance(item.command, ForceNextLocation)
+            and item.command.agent_id in self.strangers
+        }
+        return [
+            self._execute_queued_command(item, batch_forced_stranger_locs)
+            for item in pending
+        ]
 
     def move_agent(self, agent_id: str, target_location: str) -> None:
         """Move an agent across location occupant sets (handling off-site locations cleanly)."""
@@ -492,6 +549,10 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
             else:
                 self.trust_network.update_trust("child", agent.agent_id, 0.0)
 
+        teacher_trust = self.trust_network.get_trust("child", "teacher", default=0.0)
+        self._teacher_trust_increased = teacher_trust > self._prev_teacher_trust
+        self._prev_teacher_trust = teacher_trust
+
         stranger_cfg = self.config.stranger
         for stranger_id in sorted(self.strangers):
             stranger = self.strangers[stranger_id]
@@ -525,8 +586,55 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
                     ground_truth_label="harm_event",
                 )
 
-    def _collect_step_record(self) -> StepRecord:
-        """Compute step observation factors and package a StepRecord."""
+        max_growth = max(
+            (self.trust_network.trust_growth_rate(sid, "child") for sid in self.strangers),
+            default=0.0,
+        )
+        self._stranger_growth_ewma = update_ewma(
+            self._stranger_growth_ewma, max_growth, self.config.detection.ewma_lambda
+        )
+
+    def latest_detection_metadata(self) -> dict[str, Any]:
+        """Build plain metadata dict passed to Observation and scenario tipping-point rules."""
+        child_loc = self.child.location_name
+        school_stranger_colocated = any(
+            s.location_name == "school" and child_loc == "school" for s in self.strangers.values()
+        )
+        loc_trusts = [loc.trust_score for loc in self.locations.values()]
+        park_loc = self.locations.get("park")
+        return {
+            "stranger_in_proximity": self._stranger_in_proximity(),
+            "stranger_colocated_at_school": school_stranger_colocated,
+            "teacher_trust_increased": self._teacher_trust_increased,
+            "stranger_growth_rate_ewma": self._stranger_growth_ewma.value,
+            "park_trust": park_loc.trust_score if park_loc is not None else 1.0,
+            "median_location_trust": float(median(loc_trusts)) if loc_trusts else 0.0,
+            "child_at_park": child_loc == "park",
+        }
+
+    def _persist_baseline_snapshot(self) -> None:
+        if self.run_recorder is None:
+            return
+        df = self.baseline.snapshot(step=self.current_step, include_fallbacks=False)
+        if df.empty:
+            return
+        rows = [
+            BaselineSnapshotRow(
+                step=int(row["step"]),
+                factor=str(row["factor"]),
+                time_bucket=str(row["time_bucket"]),
+                day_type=str(row["day_type"]),
+                season=str(row["season"]),
+                mean=float(row["mean"]),
+                variance=float(row["variance"]),
+                count=int(row["count"]),
+            )
+            for row in df.to_dict(orient="records")
+        ]
+        self.run_recorder.log_baseline_snapshot(rows)
+
+    def _collect_and_detect(self) -> StepRecord:
+        """Compute step observation factors, run AnomalyDetector, and package StepRecord."""
         time_state = self.clock.time_at(self.current_step)
         child_loc = self.child.location_name
         loc_obj = self.locations.get(child_loc)
@@ -543,6 +651,73 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
 
         stranger_prox = 1.0 if self._stranger_in_proximity() else 0.0
         co_occ = float(len(other_occupants))
+        factors = {
+            "duration": float(self.child.time_at_location),
+            "trust_network": trust_factor,
+            "stranger_proximity": stranger_prox,
+            "co_occurrence": co_occ,
+        }
+
+        context = ContextKey(
+            time_of_day=time_state.time_bucket.value,
+            day_type=time_state.day_type.value,
+            season=time_state.season.value,
+        )
+        obs = Observation(
+            step=self.current_step,
+            context=context,
+            factors=factors,
+            location=child_loc,
+            is_burn_in=(self.run_phase == "burn_in"),
+            metadata=self.latest_detection_metadata(),
+        )
+        det = self.detector.process_step(obs)
+        self.latest_detection = det
+        self.detection_history.append(det)
+
+        if det.alert_level != self._prev_alert_level:
+            self._record_event(
+                step=self.current_step,
+                event_type="state_change",
+                params={
+                    "from": self._prev_alert_level.value,
+                    "to": det.alert_level.value,
+                    "ewma": det.ewma_value,
+                },
+                source="system",
+                ground_truth_label="none",
+            )
+            if det.alert_level in (AlertLevel.YELLOW, AlertLevel.RED):
+                self._record_event(
+                    step=self.current_step,
+                    event_type="alert_raised",
+                    params={
+                        "level": det.alert_level.value,
+                        "ewma": det.ewma_value,
+                        "reasons": det.reasons,
+                    },
+                    source="system",
+                    ground_truth_label="none",
+                )
+                alert_rec = AlertRecord(
+                    step=self.current_step,
+                    level=det.alert_level.value,
+                    reasons_json=json.dumps(det.reasons),
+                    components_json=json.dumps(det.normalized_deviations, sort_keys=True),
+                )
+                self.alert_history.append(alert_rec)
+                if self.run_recorder is not None:
+                    self.run_recorder.log_alert(alert_rec)
+            self._prev_alert_level = det.alert_level
+
+        if self.run_recorder is not None:
+            self.run_recorder.set_thresholds_status(det.thresholds_status)
+            snap_interval = self.config.recording.baseline_snapshot_every_n_steps
+            is_end_of_burn_in = self.current_step == self.config.simulation.burn_in_steps - 1
+            if (snap_interval > 0 and (self.current_step + 1) % snap_interval == 0) or (
+                is_end_of_burn_in
+            ):
+                self._persist_baseline_snapshot()
 
         agent_locations: dict[str, str] = {self.child.agent_id: self.child.location_name}
         agent_aggressions: dict[str, float] = {self.child.agent_id: self.child.aggression}
@@ -575,10 +750,10 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
             season=time_state.season.value,
             time_bucket=time_state.time_bucket.value,
             location=child_loc,
-            duration=float(self.child.time_at_location),
-            trust_network=trust_factor,
-            stranger_proximity=stranger_prox,
-            co_occurrence=co_occ,
+            duration=factors["duration"],
+            trust_network=factors["trust_network"],
+            stranger_proximity=factors["stranger_proximity"],
+            co_occurrence=factors["co_occurrence"],
             child_planned_dwell=float(self.child.planned_dwell),
             child_next_location=self.child.next_location,
             parent_location=parent.location_name if parent else "",
@@ -592,28 +767,32 @@ class ChildProtectionModel(mesa.Model):  # type: ignore[misc]
             agent_locations_json=json.dumps(agent_locations, sort_keys=True),
             trust_values_json=json.dumps(trust_values, sort_keys=True),
             agent_aggressions_json=json.dumps(agent_aggressions, sort_keys=True),
+            comp_duration=det.normalized_deviations.get("duration"),
+            comp_trust_network=det.normalized_deviations.get("trust_network"),
+            comp_stranger_proximity=det.normalized_deviations.get("stranger_proximity"),
+            comp_co_occurrence=det.normalized_deviations.get("co_occurrence"),
+            composite_score=det.composite_score,
+            ewma=det.ewma_value,
+            alert_state=det.alert_level.value,
         )
 
     def step(self) -> None:
         """Advance the simulation by one discrete time step."""
-        # 1. Apply all queued commands strictly at the start of the step.
         self._apply_pending_commands()
 
-        # 2. Automatic config-driven stranger introduction if configured.
         intro_step = self.config.stranger.introduction_step
         if intro_step is not None and self.current_step == intro_step and not self.strangers:
             self.spawn_stranger()
 
-        # 3. Fixed deterministic stepping order sorted by agent_id (never uses Mesa internal RNG).
+        # Fixed deterministic stepping order sorted by agent_id (never uses Mesa internal RNG).
         self.child.step()
         for agent_id in sorted(self.known_individuals):
             self.known_individuals[agent_id].step()
         for agent_id in sorted(self.strangers):
             self.strangers[agent_id].step()
 
-        # 4. Update trust edges and record step observation.
         self._update_trust_edges()
-        record = self._collect_step_record()
+        record = self._collect_and_detect()
         self.step_recorder.log(record)
         if self.run_recorder is not None:
             self.run_recorder.log_step(record)
@@ -631,6 +810,8 @@ def run_headless(
     *,
     steps: int | None = None,
     scripted_commands: dict[int, list[QueuedCommand]] | None = None,
+    tipping_point_rules: Sequence[TippingPointRule] = (),
+    calibrated_thresholds_path: Path | None = None,
     output_base_dir: Path | None = None,
     run_id: str | None = None,
 ) -> tuple[ChildProtectionModel, Path]:
@@ -639,6 +820,8 @@ def run_headless(
     model = ChildProtectionModel(
         config=config,
         rng=rng,
+        tipping_point_rules=tipping_point_rules,
+        calibrated_thresholds_path=calibrated_thresholds_path,
         record_to_disk=True,
         output_base_dir=output_base_dir,
         run_id=run_id,

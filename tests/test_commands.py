@@ -219,11 +219,28 @@ def test_control_plane_commands_not_in_event_log(
     assert len(model.event_log) == 0
 
 
-def test_harm_event_labeling_on_stranger_proximity_and_threshold(
+def test_force_next_location_at_step_equal_current_accepted(
     default_config: AppConfig,
     seeded_rng: np.random.Generator,
 ) -> None:
-    """SetDwell during stranger proximity and harm threshold crossing emit harm_event labels."""
+    """ForceNextLocation with at_step == current_step is accepted and executes immediately."""
+    model = ChildProtectionModel(config=default_config, rng=seeded_rng)
+    model.step()  # current_step becomes 1
+    model.enqueue_command(
+        ForceNextLocation(agent_id="child", location="park", at_step=model.current_step),
+        source="ui",
+    )
+    model.step()
+    assert model.command_results[-1].status == "applied"
+    assert model.child.location_name == "park"
+
+
+def test_harm_event_labeling_strict_rules(
+    default_config: AppConfig,
+    seeded_rng: np.random.Generator,
+) -> None:
+    """SetDwell/ForceNextLocation near stranger -> benign_perturbation + near_stranger=True;
+    harm_event only on harm_threshold crossing or forced departure with stranger."""
     model = ChildProtectionModel(config=default_config, rng=seeded_rng)
     model.enqueue_command(ForceNextLocation(agent_id="child", location="park", at_step=0))
     model.enqueue_command(SpawnStranger(location="park", aggression=0.95, initial_trust=0.58))
@@ -231,7 +248,29 @@ def test_harm_event_labeling_on_stranger_proximity_and_threshold(
 
     model.strangers["stranger_1"].in_proximity = True
     model.enqueue_command(SetDwell(location="park", minutes=10, mode="extend_current"))
-    model.step()
+    model.enqueue_command(ForceNextLocation(agent_id="child", location="school", at_step=2))
+    model.step()  # step 1: trust grows past 0.60 at park
+    model.step()  # step 2: child forced to school near stranger
 
-    labels = [e["ground_truth_label"] for e in model.event_log]
-    assert "harm_event" in labels
+    set_dwell_ev = [e for e in model.event_log if e.get("command_type") == "SetDwell"][-1]
+    assert set_dwell_ev["ground_truth_label"] == "benign_perturbation"
+    assert set_dwell_ev["near_stranger"] is True
+
+    force_ev = [e for e in model.event_log if e.get("command_type") == "ForceNextLocation"][-1]
+    assert force_ev["ground_truth_label"] == "benign_perturbation"
+    assert force_ev["near_stranger"] is True
+
+    # Harm threshold crossing emits harm_event
+    harm_events = [e for e in model.event_log if e["ground_truth_label"] == "harm_event"]
+    assert any(e["event_type"] == "harm_threshold_crossed" for e in harm_events)
+
+    # Child forced to leave WITH a stranger (both forced to same destination) -> harm_event
+    model.enqueue_command(ForceNextLocation(agent_id="child", location="park"))
+    model.enqueue_command(ForceNextLocation(agent_id="stranger_1", location="park"))
+    model.step()
+    child_with_stranger_ev = [
+        e
+        for e in model.event_log
+        if e.get("command_type") == "ForceNextLocation" and e["params"]["agent_id"] == "child"
+    ][-1]
+    assert child_with_stranger_ev["ground_truth_label"] == "harm_event"

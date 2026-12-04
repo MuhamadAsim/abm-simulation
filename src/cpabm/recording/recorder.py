@@ -343,6 +343,7 @@ class RunRecorder:
         ground_truth_label: str = "none",
         status: str = "applied",
         command_type: str | None = None,
+        near_stranger: bool | None = None,
         error: str | None = None,
     ) -> None:
         """Immediately append and flush an event line to events.jsonl."""
@@ -358,6 +359,8 @@ class RunRecorder:
         }
         if command_type is not None:
             payload["command_type"] = command_type
+        if near_stranger is not None:
+            payload["near_stranger"] = near_stranger
         if error is not None:
             payload["error"] = error
         self._events_file.write(json.dumps(payload) + "\n")

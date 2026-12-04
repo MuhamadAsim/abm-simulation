@@ -3,15 +3,15 @@
 
 simulation:
   step_minutes: 5        # Duration of each simulation tick in minutes
-  burn_in_steps: 8064    # 4 weeks (28 days * 288 steps/day) burn-in without stranger
-  run_steps: 10080       # 5 weeks total (4 weeks burn-in + 1 week evaluation)
+  burn_in_steps: 16128   # 8 weeks (56 days * 288 steps/day) burn-in without stranger
+  run_steps: 18144       # 9 weeks total (8 weeks burn-in + 1 week evaluation)
   seed: 42               # Base RNG seed passed to numpy.random.Generator
   scenario_name: default
 
 clock:
   start_hour: 7          # Hour of day at step 0 (0-23)
-  term_days: 21          # 3 weeks of term days before holiday week
-  holiday_days: 7        # 1 full holiday week per 4-week cycle
+  term_days: 14          # 2 weeks of term days before holiday week (repeated)
+  holiday_days: 7        # 1 full holiday week per 3-week cycle
   weekend_start_day: 5   # Day-of-week index (0=Mon..6=Sun) where weekend begins
   morning_start_hour: 6
   afternoon_start_hour: 12
@@ -99,6 +99,7 @@ detection:
   red_requires_n_components_above_p95: 2  # Confirmation count for red alert
   sigmoid_scale: 1.0
   provisional_quantiles: [0.99, 0.999]
+  park_growth_rate_ewma_limit: 0.005
 
 stranger:
   initial_trust: 0.05        # Initial trust edge weight for stranger agent in [0, 1]

@@ -3,14 +3,14 @@
 
 simulation:
   step_minutes: 5
-  burn_in_steps: 8064
-  run_steps: 10080
+  burn_in_steps: 16128
+  run_steps: 18144
   seed: 42
   scenario_name: school
 
 clock:
   start_hour: 7
-  term_days: 21
+  term_days: 14
   holiday_days: 7
   weekend_start_day: 5
   morning_start_hour: 6
@@ -99,11 +99,12 @@ detection:
   red_requires_n_components_above_p95: 2
   sigmoid_scale: 1.0
   provisional_quantiles: [0.99, 0.999]
+  park_growth_rate_ewma_limit: 0.005
 
 stranger:
   initial_trust: 0.05
   aggression_level: 0.5
-  introduction_step: 8064    # Introduced after 4-week burn-in in school scenario
+  introduction_step: 16128   # Introduced after 8-week burn-in in school scenario
   r_min: 0.02
   r_max: 0.20
   trust_decay_per_step: 0.005

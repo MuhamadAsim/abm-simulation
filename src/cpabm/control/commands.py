@@ -119,6 +119,7 @@ class CommandResult:
     source: CommandSource
     ground_truth_label: str
     params: dict[str, Any]
+    near_stranger: bool | None = None
 
 
 @dataclass(frozen=True)
